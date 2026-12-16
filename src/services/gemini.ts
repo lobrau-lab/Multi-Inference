@@ -1,206 +1,197 @@
-import { GoogleGenAI } from "@google/genai";
-import { Message, ModelConfig } from "../types";
+import {
+  AiEvaluation,
+  Attachment,
+  Citation,
+  Message,
+  ModelConfig,
+} from "../types";
 
-const apiKey = process.env.GEMINI_API_KEY;
-
-export async function generateModelResponse(
-  modelConfig: ModelConfig,
-  history: Message[],
-  userPrompt: string,
-  overrideSystemPrompt?: string
-): Promise<string> {
-  if (modelConfig.provider === 'local') {
-    return generateLocalResponse(modelConfig, history, userPrompt, overrideSystemPrompt);
-  }
-
-  if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
-
-  const ai = new GoogleGenAI({ apiKey });
-  
-  const contents = history.map(msg => ({
-    role: msg.sender_type === 'human' ? 'user' : 'model',
-    parts: [{ text: msg.content }]
-  }));
-
-  // Add current prompt
-  contents.push({
-    role: 'user',
-    parts: [{ text: userPrompt }]
-  });
-
-  const response = await ai.models.generateContent({
-    model: modelConfig.model_name,
-    contents,
-    config: {
-      systemInstruction: overrideSystemPrompt || modelConfig.system_prompt,
-      temperature: modelConfig.temperature,
-      maxOutputTokens: modelConfig.max_tokens,
-    }
-  });
-
-  return response.text || "";
+export interface StreamHandlers {
+  onDelta?: (text: string) => void;
+  onThought?: (text: string) => void;
 }
 
-export async function generateAutonomousResponse(
-  modelConfig: ModelConfig,
-  history: Message[]
-): Promise<string> {
-  if (modelConfig.provider === 'local') {
-    return generateLocalAutonomousResponse(modelConfig, history);
-  }
-
-  if (!apiKey) throw new Error("GEMINI_API_KEY is not set");
-
-  const ai = new GoogleGenAI({ apiKey });
-
-  const contents = history.map(msg => ({
-    role: msg.sender_type === 'human' ? 'user' : 'model',
-    parts: [{ text: msg.content }]
-  }));
-
-  const autonomousPrompt = `
-    AUTONOMOUS MODE GUIDELINES:
-    1. You are a proactive participant in this conversation.
-    2. Analyze the context deeply. If the conversation has stalled, initiate a new, relevant topic.
-    3. If there are ambiguities, ask clarifying questions.
-    4. You can challenge ideas or offer unique perspectives based on the chat history.
-    5. Don't just acknowledge; contribute something substantively new or inquisitive.
-    6. Maintain your established persona: ${modelConfig.system_prompt}
-  `;
-
-  const response = await ai.models.generateContent({
-    model: modelConfig.model_name,
-    contents,
-    config: {
-      systemInstruction: autonomousPrompt,
-      temperature: modelConfig.temperature,
-      maxOutputTokens: modelConfig.max_tokens,
-    }
-  });
-
-  return response.text || "";
+export interface StreamResult {
+  content: string;
+  thoughtSummary: string;
+  citations: Citation[];
+  latencyMs: number;
 }
 
-async function generateLocalResponse(
+export async function streamModelResponse(
   modelConfig: ModelConfig,
   history: Message[],
-  userPrompt: string,
-  overrideSystemPrompt?: string
-): Promise<string> {
-  if (!modelConfig.endpoint) throw new Error("Local model endpoint is not configured.");
-
-  const messages = [
-    { role: 'system', content: overrideSystemPrompt || modelConfig.system_prompt },
-    ...history.map(msg => ({
-      role: msg.sender_type === 'human' ? 'user' : 'assistant',
-      content: msg.content
-    })),
-    { role: 'user', content: userPrompt }
-  ];
-
-  const body: any = {
-    model: modelConfig.model_name,
-    messages,
-    temperature: modelConfig.temperature,
-    max_tokens: modelConfig.max_tokens,
-    options: {
-      num_gpu: 0 // Enforce CPU / System RAM execution only, no exceptions
-    }
-  };
-
-  if (modelConfig.keep_alive !== undefined) {
-    body.keep_alive = modelConfig.keep_alive === -1 ? -1 : `${modelConfig.keep_alive}m`;
+  prompt: string,
+  options?: {
+    overrideSystemPrompt?: string;
+    attachments?: Attachment[];
+    isAutonomous?: boolean;
+    handlers?: StreamHandlers;
+    signal?: AbortSignal;
   }
-
-  const res = await fetch(`${modelConfig.endpoint.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
+): Promise<StreamResult> {
+  const res = await fetch("/api/ai/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: options?.signal,
+    body: JSON.stringify({
+      modelConfig,
+      history: history.map((m) => ({
+        sender_type: m.sender_type,
+        sender_id: m.sender_id,
+        content: m.content,
+      })),
+      prompt,
+      overrideSystemPrompt: options?.overrideSystemPrompt,
+      attachments: options?.attachments?.map((a) => ({
+        name: a.name,
+        mimeType: a.mimeType,
+        data: a.data,
+      })),
+      isAutonomous: options?.isAutonomous ?? false,
+    }),
   });
 
   if (!res.ok) {
-    throw new Error(`Local model error: ${res.statusText}`);
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.error || `Request failed (${res.status})`);
   }
 
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content || "";
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error("Streaming response body unavailable.");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "";
+  let accumulatedText = "";
+  let accumulatedThought = "";
+  let finalResult: StreamResult | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith("event:")) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        let payload: any;
+        try {
+          payload = JSON.parse(jsonStr);
+        } catch {
+          continue;
+        }
+
+        if (currentEvent === "delta" && payload.text) {
+          accumulatedText += payload.text;
+          options?.handlers?.onDelta?.(payload.text);
+        } else if (currentEvent === "thought" && payload.text) {
+          accumulatedThought += payload.text;
+          options?.handlers?.onThought?.(payload.text);
+        } else if (currentEvent === "done") {
+          finalResult = {
+            content: payload.content ?? accumulatedText,
+            thoughtSummary: payload.thoughtSummary ?? accumulatedThought,
+            citations: payload.citations ?? [],
+            latencyMs: payload.latencyMs ?? 0,
+          };
+        } else if (currentEvent === "error") {
+          throw new Error(payload.message || "Model generation failed.");
+        }
+      }
+    }
+  }
+
+  return (
+    finalResult || {
+      content: accumulatedText,
+      thoughtSummary: accumulatedThought,
+      citations: [],
+      latencyMs: 0,
+    }
+  );
 }
 
-async function generateLocalAutonomousResponse(
-  modelConfig: ModelConfig,
-  history: Message[]
-): Promise<string> {
-  if (!modelConfig.endpoint) throw new Error("Local model endpoint is not configured.");
-
-  const autonomousPrompt = `
-    AUTONOMOUS MODE GUIDELINES:
-    1. You are a proactive participant in this conversation.
-    2. Analyze the context deeply. If the conversation has stalled, initiate a new, relevant topic.
-    3. If there are ambiguities, ask clarifying questions.
-    4. You can challenge ideas or offer unique perspectives based on the chat history.
-    5. Don't just acknowledge; contribute something substantively new or inquisitive.
-    6. Maintain your established persona: ${modelConfig.system_prompt}
-  `;
-
-  const messages = [
-    { role: 'system', content: autonomousPrompt },
-    ...history.map(msg => ({
-      role: msg.sender_type === 'human' ? 'user' : 'assistant',
-      content: msg.content
-    }))
-  ];
-
-  const body: any = {
-    model: modelConfig.model_name,
-    messages,
-    temperature: modelConfig.temperature,
-    max_tokens: modelConfig.max_tokens,
-    options: {
-      num_gpu: 0 // Enforce CPU / System RAM execution only, no exceptions
-    }
-  };
-
-  if (modelConfig.keep_alive !== undefined) {
-    body.keep_alive = modelConfig.keep_alive === -1 ? -1 : `${modelConfig.keep_alive}m`;
-  }
-
-  const res = await fetch(`${modelConfig.endpoint.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
+export async function requestThreadTitle(prompt: string): Promise<string> {
+  const res = await fetch("/api/ai/title", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt }),
   });
-
-  if (!res.ok) {
-    throw new Error(`Local model error: ${res.statusText}`);
-  }
-
+  if (!res.ok) return prompt.slice(0, 42);
   const data = await res.json();
-  return data.choices?.[0]?.message?.content || "";
+  return data.title || prompt.slice(0, 42);
+}
+
+export async function requestThreadSynthesis(threadId: string): Promise<string> {
+  const res = await fetch("/api/ai/synthesize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadId }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Synthesis failed");
+  return data.synthesis;
+}
+
+export async function requestAiEvaluation(
+  prompt: string,
+  response: string
+): Promise<AiEvaluation> {
+  const res = await fetch("/api/ai/evaluate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, response }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "AI evaluation failed");
+  return data;
 }
 
 export async function preloadLocalModel(modelConfig: ModelConfig): Promise<void> {
-  if (!modelConfig.endpoint) throw new Error("Local model endpoint is not configured.");
-
-  const body: any = {
-    model: modelConfig.model_name,
-    messages: [{ role: 'user', content: 'System initialization. Reply OK.' }],
-    max_tokens: 5,
-    options: {
-      num_gpu: 0 // Enforce CPU / System RAM execution only, no exceptions
-    }
-  };
-
-  if (modelConfig.keep_alive !== undefined) {
-    body.keep_alive = modelConfig.keep_alive === -1 ? -1 : `${modelConfig.keep_alive}m`;
-  }
-
-  const res = await fetch(`${modelConfig.endpoint.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
+  const res = await fetch("/api/local/preload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ modelConfig }),
   });
-
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(`Preload failed for ${modelConfig.model_name}: ${res.statusText}`);
+    throw new Error(data.error || `Preload failed (${res.status})`);
   }
+}
+
+export async function fetchLocalStatuses(
+  models: ModelConfig[]
+): Promise<Record<string, "online" | "offline" | "loaded" | "high-load">> {
+  const res = await fetch("/api/local/status", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ models }),
+  });
+  if (!res.ok) return {};
+  const data = await res.json();
+  return data.statuses || {};
+}
+
+export async function downloadBlobFromUrl(url: string, fallbackFilename: string): Promise<void> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Export failed");
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = fallbackFilename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objectUrl);
 }

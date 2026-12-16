@@ -1,5 +1,8 @@
 {
   "name": "Remix: Multi-Model LLM Collaboration Hub",
   "description": "A real-time platform where multiple Gemini models interact with users and each other, featuring a shared conversation pool and dataset editor for fine-tuning.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
